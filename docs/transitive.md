@@ -22,3 +22,48 @@ TRL 原作者的 AntMaze 命令显式启用 `oracle_distill=True`。DCRL 仓库�
 本地修改包括包内导入、可配置的 head 数、沿 head 轴的最小值、TRL 训练日志的 loss 均值，以及每个实验独立的 NumPy `RandomState`。同一方法与种子的两个 K 条件共用采样协议，评估不会消耗训练随机数。本实验用数据加载器恢复的轨迹边界来采样，紧凑数据保留终点状态作为候选目标，训练动作按上游加载器的范围裁剪。
 
 运行 `python -m pytest -q tests/test_transitive.py` 可检查两种方法、两种 K 的 CPU 更新。测试用小型网络验证 head 输出形状、策略聚合、轨迹内子目标、确定性动作和 Flax checkpoint 回读。`small=True` 将隐藏层改为两个 32 单元的层，batch 改为 16，DCRL 改用 8 个调度槽。正式设置见 `algorithms/transitive.py`。
+
+## DCRL K=5 动作排序诊断
+
+这次实验使用已训练的 DCRL K=5 模型，只做前向推理。要检验的问题是，改用五个 critic 的最低分后，有多少原本领先的扰动动作排到了数据动作后面，以及反向翻转发生了多少次。
+
+### 任务清单
+
+1. 准备 `antmaze-large-play-v2.hdf5` 和 DCRL K=5 最终权重。保留了原始运行目录时，指定其中的 `result.json`，脚本会找到对应的 `model.ckpt`。
+2. 固定诊断种子，从离线数据抽取状态、该状态的数据动作和同轨迹未来目标 XY。每个数据动作加一次独立高斯噪声，并把扰动后的动作裁剪到 [−1, 1]。10 个组合共用这些样本。
+3. 用五个在线 critic 对每个样本的两种动作分别打分。在同一模型的五个 head（编号 1 至 5）中枚举全部 10 个二头组合，再比较五头一起取最小值时的排序。
+4. 查看每种组合的正向翻转、反向翻转、平局和平均降分，确定方向在多少个组合中一致。
+
+### 内网运行
+
+从仓库根目录执行下面的命令。一次 CPU 运行覆盖全部 10 个组合。
+
+```bash
+JAX_PLATFORMS=cpu /opt/jax/bin/python scripts/diagnose_dcrl_rankings.py \
+  --result runs/pairs/full/dcrl-k5/seed-0/result.json \
+  --data data/antmaze-large-play-v2.hdf5 \
+  --out runs/dcrl-rankings
+```
+
+只有权重文件时，将 `--result …/result.json` 换成 `--checkpoint /实际目录/model.ckpt`。默认参数为 `--samples 8192 --seed 2026 --noise-std 0.10 --tie-atol 1e-6 --batch-size 512`。其中 `--seed` 控制抽样和扰动，`--noise-std` 是每个动作分量在裁剪前的噪声标准差。
+
+在已有训练镜像的 Linux 宿主机上，也可从仓库根目录运行。沿用训练时的 `ANTMAZE_DATA` 和 `ANTMAZE_RUNS` 路径，报告只写入当前仓库的 `runs/ranking-reports/seed-2026/`。
+
+```bash
+mkdir -p runs/ranking-reports
+docker run --rm --network none -e JAX_PLATFORMS=cpu \
+  --workdir /src --entrypoint /opt/jax/bin/python \
+  -v "$PWD:/src:ro" -v "${ANTMAZE_DATA:-$PWD/data}:/data:ro" \
+  -v "${ANTMAZE_RUNS:-$PWD/runs}:/trained:ro" -v "$PWD/runs/ranking-reports:/reports" \
+  "${ANTMAZE_IMAGE:-antmaze-critics:1}" scripts/diagnose_dcrl_rankings.py \
+  --data /data/antmaze-large-play-v2.hdf5 \
+  --result /trained/pairs/full/dcrl-k5/seed-0/result.json --out /reports/seed-2026
+```
+
+### 怎样读结果
+
+- **`pairs.csv`** 每个二头组合占一行。比较同一状态与目标下的原始 logit，分别计算数据动作的最低分和扰动动作的最低分。差值绝对值在平局容差内记为平局。每行包含从二头到五头的 3×3 转移计数，9 个格子相加等于样本数。`perturbed_to_data` 表示从扰动领先翻为数据领先的次数，`data_to_perturbed` 表示反方向的次数。
+- **`data_drop` 和 `perturbed_drop`** 是两种动作各自从二头最低分到五头最低分的平均降幅，单位都是 logit。两者都可以为正。当 `perturbed_drop > data_drop` 时，数据动作相对扰动动作的平均分差增大。结合翻转次数可以看出这点差异是否足以改变排序。
+- **`summary.json` 和 `scores.npz`** 分别用于核对运行设置和复查具体样本。后者保存抽样索引和逐头得分，可以定位发生翻转的状态与目标。
+
+如果大多数组合都出现 `perturbed_to_data > data_to_perturbed`，且扰动动作的平均降分更大，就支持“五头取最小值更常压低这类扰动动作”的解释。10 个组合共用同一个 checkpoint 和同一批样本。这个诊断检验排序机制。38% 到 56% 的导航成功率差异还涉及分别训练得到的两个策略。
