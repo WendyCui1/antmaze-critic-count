@@ -26,10 +26,32 @@ IQL 使用 r−1，将数据动作夹到绝对值 1−1e−5 的范围内。两�
 
 ## 移植与数值差异
 
-CRL 和 IQL 从 JAX 移植到 PyTorch，初始化种子、浮点运算和优化器实现会产生数值差异。CRL 采用 NumPy 按有效行有放回抽样，原始 Reverb 使用按轨迹随机偏移与交错组成批次，连续批次间的相关性会有所不同。K=5 是对已公开 twin 分支的推广。actor 仅计算同索引的内积，等价于完整 logit 矩阵的对角线。BC 在 ±0.999 边界使用 Acme 的尾部概率密度，极远尾部使用正态分布渐近展开。TD3+BC 对 actor 的绝对 Q 分母设 1e−8 的下限。[Acme 边界对数似然](https://github.com/google-deepmind/acme/blob/master/acme/jax/networks/distributional.py#L165-L203)
+CRL 和 IQL 从 JAX 移植到 PyTorch，初始化种子、浮点运算和优化器实现会产生数值差异。CRL 的策略与 critic 优化器使用 Adam eps=1e-7。较早提交 fbd250c 使用了 PyTorch 默认值 1e-8，已有权重保留其实际训练历史。[作者的优化器参数](https://github.com/google-research/google-research/blob/3f50d68e50ea49b01f476b4ff77fa473168a9dd7/contrastive_rl/contrastive/builder.py#L67-L72)
+
+CRL 采用 NumPy 按有效行有放回抽样，原始 Reverb 使用按轨迹随机偏移与交错组成批次，连续批次间的相关性会有所不同。K=5 是对已公开 twin 分支的推广。actor 仅计算同索引的内积，等价于完整 logit 矩阵的对角线。BC 在 ±0.999 边界使用 Acme 的尾部概率密度，极远尾部使用正态分布渐近展开。TD3+BC 对 actor 的绝对 Q 分母设 1e−8 的下限。[Acme 边界对数似然](https://github.com/google-deepmind/acme/blob/master/acme/jax/networks/distributional.py#L165-L203)
 
 从仓库根目录运行 CPU 回归检查。小配置采用 32 宽隐藏层和大小为 16 的批，仅用于验证代码路径。
 
 ```bash
 python -m unittest discover -s tests -p test_torch_agents.py -v
 ```
+
+## 已保存的 CRL 模型诊断
+
+在有该项目 PyTorch 依赖和原始 v2 数据的环境中，可以直接检查两个 75,000 步的正式模型。命令只执行前向推理，输出包含原评估、最后一次训练指标、各 critic 的目标区分能力和 actor 的动作统计。若两个模型的原始结果目录都可访问，执行：
+
+```bash
+python scripts/diagnose_crl.py --data data/antmaze-large-play-v2.hdf5 \
+  --results runs/pairs/full/crl-k2-75k/seed-0/result.json runs/pairs/full/crl-k5/seed-0/result.json
+```
+
+也可以提供导出的审计 ZIP 与两个模型，按 K=2、K=5 的顺序传入：
+
+```bash
+python scripts/diagnose_crl.py --data data/antmaze-large-play-v2.hdf5 \
+  --audit-zip crl-audit-records.zip --models k2.ckpt k5.ckpt
+```
+
+两组共用从训练数据独立抽取的 2,048 个状态、数据动作和轨迹内未来目标。每个 critic 的 `win_vs_shuffled_goal_ties_half` 表示真实未来目标的分数超过错配目标的样本比例，平局计半。actor 的 `mean_abs_change_when_goal_shuffled` 衡量固定状态、只轮换目标时动作会变化多少。`mode_saturation_fraction` 为评估动作分量中绝对值至少 0.99 的比例，同时给出数据动作的对应比例。这些统计适用于定位异常，单项读数不能确定导航失败的原因。
+
+要复查真实策略轨迹，在任一命令后添加 `--episodes 20 --env-python /opt/d4rl/bin/python`，使用原评估种子的前 20 个回合。输出包含逐回合的起始、最接近和终止时的目标 XY 欧氏距离。可达的迷宫路线可能绕路，XY 距离只是辅助观测。无需更新参数或分配 GPU。

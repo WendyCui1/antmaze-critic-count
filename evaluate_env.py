@@ -85,8 +85,8 @@ def _worker():
         protocol.close()
 
 
-def evaluate(learner, env_id, episodes, seed, env_python=None):
-    """Return percentage success and D4RL normalized return for seeds seed+i."""
+def evaluate(learner, env_id, episodes, seed, env_python=None, *, collect_distances=False):
+    """Evaluate seeds seed+i, optionally recording each episode's XY goal distances."""
     if env_id not in ENV_IDS:
         raise ValueError("expected " + " or ".join(ENV_IDS))
     if episodes < 1 or seed < 0 or seed + episodes - 1 >= 2**32:
@@ -107,6 +107,10 @@ def evaluate(learner, env_id, episodes, seed, env_python=None):
 
     returns = np.zeros(episodes, dtype=np.float64)
     successes = np.zeros(episodes, dtype=bool)
+    if collect_distances:
+        initial = np.empty(episodes, dtype=np.float32)
+        minimum = np.empty_like(initial)
+        final = np.empty_like(initial)
     try:
         ask("init", env_id=env_id, seed=seed, width=width)
         for start in range(0, episodes, width):
@@ -117,6 +121,10 @@ def evaluate(learner, env_id, episodes, seed, env_python=None):
             if states.shape != (count, 29) or goals.shape != (count, 2):
                 raise ValueError("unexpected D4RL AntMaze observation/goal shape")
             ids = np.arange(count)
+            if collect_distances:
+                distances = np.linalg.norm(states[:, :2] - goals, axis=1)
+                initial[start:start + count] = distances
+                minimum[start:start + count] = distances
             for _ in range(1000):  # D4RL registers a 1000-step TimeLimit.
                 actions = np.asarray(learner.act(states, goals[ids]), dtype=np.float32)
                 if actions.shape != (len(ids), 8) or not np.isfinite(actions).all():
@@ -125,11 +133,17 @@ def evaluate(learner, env_id, episodes, seed, env_python=None):
                 rewards = np.asarray(step["rewards"])
                 returns[start + ids] += rewards
                 successes[start + ids] |= rewards > 0
+                states = np.asarray(step["states"], dtype=np.float32)
+                if collect_distances:
+                    # Capture terminal observations before removing their lanes.
+                    distances = np.linalg.norm(states[:, :2] - goals[ids], axis=1)
+                    final[start + ids] = distances
+                    minimum[start + ids] = np.minimum(minimum[start + ids], distances)
                 active = ~np.asarray(step["finished"], dtype=bool)
                 ids = ids[active]
                 if not len(ids):
                     break
-                states = np.asarray(step["states"], dtype=np.float32)[active]
+                states = states[active]
             else:
                 raise RuntimeError("D4RL did not terminate at its registered episode limit")
         scores = ask("normalize", returns=returns.tolist())["scores"]
@@ -144,8 +158,13 @@ def evaluate(learner, env_id, episodes, seed, env_python=None):
         with contextlib.suppress(BrokenPipeError):
             proc.stdin.close()
         proc.stdout.close()
-    return {"success_rate": float(successes.mean() * 100),
-            "normalized_score": float(np.mean(scores)), "episodes": episodes, "seed": seed}
+    result = {"success_rate": float(successes.mean() * 100),
+              "normalized_score": float(np.mean(scores)), "episodes": episodes, "seed": seed}
+    if collect_distances:
+        result["xy_distances"] = {
+            "initial": initial.tolist(), "minimum": minimum.tolist(), "final": final.tolist(),
+        }
+    return result
 
 
 if __name__ == "__main__" and sys.argv[1:] == ["--worker"]:

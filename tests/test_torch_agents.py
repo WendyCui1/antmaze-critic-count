@@ -51,6 +51,14 @@ class TorchAgentTests(unittest.TestCase):
         self.assertAlmostEqual(np.mean(ix <= 40), p_early, delta=0.008)
         np.testing.assert_array_equal(future_indices(rows, rows + 1, np.random.default_rng(3)), rows + 1)
 
+    def test_optimizer_epsilon_matches_each_method(self):
+        for method, eps in (("crl", 1e-7), ("td3bc", 1e-8), ("iql", 1e-8)):
+            with self.subTest(method=method):
+                agent = create(method, 2, 0, self.data, "cpu", True)
+                for optimizer in agent.optimizers.values():
+                    for group in optimizer.param_groups:
+                        self.assertEqual(group["eps"], eps)
+
     def test_crl_uses_timeout_trajectory_even_across_a_reward_terminal(self):
         rows = np.arange(len(self.data.observations))
         self.data.crl_episode_ends = self.data.episode_ends.copy()

@@ -139,11 +139,11 @@ class Learner(nn.Module):
         if not len(self.indices):
             raise ValueError("No valid training transitions.")
 
-    def finish_init(self):
+    def finish_init(self, adam_eps=1e-8):
         self.to(self.device)
         for name in ("actor", "critics", "value"):
             if hasattr(self, name):
-                self.optimizers[name] = torch.optim.Adam(getattr(self, name).parameters(), lr=LR)
+                self.optimizers[name] = torch.optim.Adam(getattr(self, name).parameters(), lr=LR, eps=adam_eps)
 
     def tensor(self, value):
         return torch.as_tensor(value, device=self.device, dtype=torch.float32)
@@ -206,7 +206,8 @@ class CRL(Learner):
         self.critics = nn.ModuleList(
             ContrastiveCritic(self.obs_dim, self.act_dim, width) for _ in range(k)
         )
-        self.finish_init()
+        # The original CRL builder specifies this epsilon for both Adam optimizers.
+        self.finish_init(adam_eps=1e-7)
         self.register_buffer("pair_labels", torch.eye(self.batch_size, device=self.device),
                              persistent=False)
 
