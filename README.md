@@ -1,39 +1,41 @@
-# D4RL AntMaze large-play 上的 critic 数量实验
+# 在 D4RL AntMaze 上比较 2 和 5 个 critic
 
-## 小实验：复现论文中 CRL 的两格结果
+默认运行 **CRL+BC、TD3+BC、IQL、DCRL** 四种算法。固定 `antmaze-large-play-v2` 和训练种子 0，每种算法各跑 K=2 和 K=5。8 张 H100 80 GB 各负责一次独立训练。同一算法内，两组使用相同的训练步数、每个 critic 的网络宽深、batch、数据和评估种子。
 
-默认只跑 **CRL+BC、一个任务、一个种子、两次训练**。固定 `antmaze-large-play-v2` 和 seed 0，K=2 训练 150,000 步，K=5 训练 75,000 步。保留原论文的网络大小、batch 及每个评估点 1,000 回合。[CRL 表 1](https://arxiv.org/html/2206.07568#S5.T1) · [训练预算](https://arxiv.org/pdf/2206.07568v1#page=10)
+| GPU（K=2 / K=5） | 算法 | 每组更新步数 | 主读数 |
+|---|---|---:|---|
+| 0 / 1 | CRL+BC | 75,000 | 终点 1,000 回合的成功率 |
+| 2 / 3 | TD3+BC | 1,000,000 | 最后 10 个检查点的平均归一化分数，每点 10 回合 |
+| 4 / 5 | IQL | 1,000,000 | 终点 100 回合的平均归一化分数 |
+| 6 / 7 | DCRL | 1,000,000 | 终点 100 回合的成功率 |
 
-按下文准备镜像和数据后，在仓库根目录执行：
+成功率以百分比表示，归一化分数采用 D4RL 的 `100 × normalized_return`。TD3+BC 在 955,000 到 1,000,000 步之间、每隔 5,000 步评估一次。主结果是同一行内 **K=5 减 K=2** 的差值。
+
+## 运行
+
+已准备好本项目的 Docker 镜像和官方 v2 HDF5 时，在内网 Linux 服务器的仓库根目录执行：
 
 ```bash
-bash scripts/h100.sh mini
+git pull --ff-only
+bash scripts/h100.sh pairs
 ```
 
-默认使用 GPU 0、1 各跑一个条件；单卡运行用 `CRL_GPUS=0 bash scripts/h100.sh mini`，两组会依次执行。已有上版镜像和数据的用户更新仓库即可。宿主机使用 Python 3.9+ 读取结果。
+训练容器只读挂载当前仓库的代码，之前构建的 `antmaze-critics:1` 镜像可以继续提供 PyTorch、JAX 和 MuJoCo 依赖。镜像或数据尚未就绪时，先按下节准备。用 `python3 run.py plan` 可在启动训练前核对八个任务。无参执行 `bash scripts/h100.sh` 也会启动这八组。可选的 `bash scripts/h100.sh smoke` 为同八组各做两次小网络更新和一次真实环境评估，独立写入 `runs/pairs/smoke/`。
 
-结束时会显示两个比较。**对照论文**时，看 K=2 在 150,000 步和 K=5 在 75,000 步的成功率，论文五个种子的均值分别为 41.6% 和 48.6%。**看 critic 数量的影响**时，取两组在 75,000 步的同种子成功率之差，无需额外训练。一个种子只能给出一次配对观测。
+全部结束后，终端显示四组差值，并写入 **`runs/pairs/full/four_pairs.csv`**。运行 `bash scripts/h100.sh summary` 可重新读取结果。每个种子的模型、原始读数和训练配置位于 `runs/pairs/full/<condition>/seed-0/`，子进程日志位于 `runs/pairs/launch-logs/`。重新启动会识别并跳过同配置已完成的训练，中断的训练在新的尝试目录从头开始。通过 `ANTMAZE_RUNS`、`ANTMAZE_DATA` 可以指定宿主机绝对路径。
 
-## 扩展实验（40 次训练）
+## K 在每种算法里的含义
 
-在同一份 D4RL v2 数据上重跑 CRL 表 1 红框中的四个条件，并在 CRL、Transitive RL（TRL）、Divide-and-Conquer RL（DCRL）三个方法内分别比较 K=2 与 K=5。同一方法内以相同步数配对，保持数据、每个 critic 的宽深和评估协议一致。五个相同的训练种子 0–4，共 40 次训练。[CRL 表 1](https://arxiv.org/html/2206.07568#S5.SS5) · [TRL](https://arxiv.org/abs/2510.22512) · [DCRL](https://arxiv.org/abs/2609.02237)
+- **CRL+BC** 为每个 critic 分别训练状态–动作编码器和目标编码器。Actor 更新时取 K 个 logits 的最小值。表 1 的两个历史终点分别是 K=2 在 150,000 步、K=5 在 75,000 步；这里两组都在 75,000 步比较。[论文表 1](https://arxiv.org/html/2206.07568#S5.T1) · [原论文训练预算](https://arxiv.org/pdf/2206.07568v1#page=10)
+- **TD3+BC** 为 K 个独立 Q 各维护一个目标网络。Bellman 目标取 K 个目标 Q 的最小值。Actor 保留原算法对第一个在线 Q 的优化。[训练实现说明](docs/torch-protocol.md)
+- **IQL** 同样有 K 个在线 Q 和相应的目标 Q。取 K 个目标 Q 的最小值拟合单个 V 并计算策略权重，每个在线 Q 继续用 V 构造 TD 目标。[训练实现说明](docs/torch-protocol.md)
+- **DCRL** 使用 K 个 XY 目标 critic 及其目标网络，actor 取 K 个 logits 的最小值。两组固定 128 个递归树调度槽和 25 步传播。[DCRL 配置与源代码](docs/transitive.md)
 
-| 条件 | D4RL 版本 | 每个种子的更新步数 | 每个种子的读数 | CRL 表 1 参考值 |
-|---|---|---:|---|---:|
-| CRL+BC，K=2 | v2 | 150,000 | 75,000 和 150,000 步各评估 1,000 回合 | 41.6 ± 6.0 |
-| CRL+BC，K=5 | v2 | 75,000 | 75,000 步评估 1,000 回合 | 48.6 ± 4.4 |
-| TD3+BC | v2 | 1,000,000 | 最后 10 个评估点，每点 10 回合，取均值 | 0.2（v0） |
-| IQL | v2 | 1,000,000 | 终点评估 100 回合 | 39.6（v0） |
-| TRL，K=2 或 5 | v2 | 各 1,000,000 | 各在终点评估 100 回合 | — |
-| DCRL，K=2 或 5 | v2 | 各 1,000,000 | 各在终点评估 100 回合 | — |
+TD3+BC 与 IQL 的 K=5 属于这次新增的消融。一个种子给出一次配对观测；K 同时影响参数数量、计算量和集成估值，若要估计跨种子波动还需额外重复。
 
-参考列是论文公布的数字。其中两个 TD 基线来自 v0，实验矩阵内的训练数据、模拟器和评估环境统一为 v2。CRL 两个历史终点相差 75,000 步。看 critic 数量的影响时，取同一种子两组在 **75,000 步** 的成功率相减。TRL 和 DCRL 的 D4RL 迁移实验均在 **1,000,000 步** 做配对。TD3+BC 和 IQL 使用 D4RL 归一化回报 ×100。CRL、TRL、DCRL 使用至少一次达到目标的回合比例 ×100。[CRL 原始训练预算](https://arxiv.org/pdf/2206.07568v1) · [TD3+BC](https://arxiv.org/abs/2106.06860) · [IQL](https://arxiv.org/abs/2110.06169)
+## 首次准备镜像与数据
 
-K 在 CRL 中计独立的 state-action/goal 编码器对。每个 head 自己学习，actor 逐样本取 K 个分数的最小值。TRL 保留其 AntMaze 配置，对 K 个完整状态 teacher 与 K 个 XY student 分别计算，对 actor 使用 student 的最小值。DCRL 使用 K 个 XY critic。这里预先指定了迁移任务的 100 万步终点；DCRL 原论文在 OGBench 的部分表图取最后三个检查点的平均。批内轨迹片段采样参数在同一方法的 K=2 和 K=5 之间相同。这个设计能估计改变 K 的总效果；扩大 K 同时改变了参数量、单步计算量和最小值聚合的保守程度，三者的贡献无法用这 40 次训练拆开。[Torch 方法](docs/torch-protocol.md) · [TRL 与 DCRL 的实现及差异](docs/transitive.md)
-
-## 联网机器上准备镜像和数据
-
-在有 Docker 的 Linux x86_64 机器执行。正式训练机可全程断网。镜像内包含两个训练框架和独立的历史 D4RL 评估环境，构建时会检查 v2 模拟器。先查看实验矩阵也可直接运行 `python3 run.py plan`。
+在有网络的 Linux x86_64 机器执行。将镜像、`data/` 和同一提交的仓库转到内网，在训练机执行 `docker load -i antmaze-critics-image.tar.gz` 后即可运行上面的命令。[镜像和 GPU 检查](docs/container.md) · [数据与模拟器](docs/data.md)
 
 ```bash
 git clone https://github.com/WendyCui1/antmaze-critic-count.git
@@ -45,31 +47,6 @@ docker run --rm --entrypoint python -v "$PWD/data:/work/data" \
 docker save antmaze-critics:1 | gzip > antmaze-critics-image.tar.gz
 ```
 
-将镜像归档和整个 `data/` 目录传到内网，内网使用同一提交的仓库。数据脚本校验 Berkeley 原始 v2 HDF5 的 SHA-256，并记录版本、来源及轨迹边界。[数据及评估说明](docs/data.md) · [镜像依赖](docs/container.md)
+## 其他已保留的实验
 
-## 内网运行
-
-载入镜像后，执行小实验入口。
-
-```bash
-docker load -i antmaze-critics-image.tar.gz
-bash scripts/h100.sh mini
-```
-
-如需八卡扩展矩阵，可依次运行 `bash scripts/h100.sh smoke`、`bash scripts/h100.sh full`、`bash scripts/h100.sh summary`。
-
-可用环境变量 `ANTMAZE_DATA`、`ANTMAZE_RUNS` 设置宿主机的绝对目录。扩展矩阵的子进程日志位于 `runs/launch-logs/`。相同代码、数据和协议下重跑会跳过已完成的种子。中断的种子从第 1 步重跑，保留之前尝试的日志。每个成功种子保存最终权重、评估结果、训练指标、配置和数据哈希。
-
-## 读取扩展实验的汇总
-
-- `runs/full/paired_seeds.csv` 给出每个配对种子的 K=2、K=5 和差值（百分点）。这是看某个算法是否稳定受益的原始读数。
-- `runs/full/paired_summary.csv` 给出三种算法各自的平均差值、种子间样本标准差及五个配对差值的双侧 95% t 区间。正值表示 K=5 的平均成功率更高。
-- `runs/full/conditions.csv` 和 `seed_scores.csv` 给出各条件在预先指定终点的汇总及逐种子成绩，含红框四格。在仓库根目录提前执行 `python3 run.py summary --allow-partial` 可列出缺失的条件和种子。
-
-完整成功率需由 40 次训练、真实模拟器评估产生。CRL、TD3+BC 和 IQL 为 PyTorch 移植；TRL/DCRL 基于作者的 JAX 代码。仓库包含数据、训练及评估路径的回归测试，方法文档列出移植和 D4RL 适配细节。
-
-## 本次发布的验证范围
-
-实际下载的 Berkeley v2 HDF5 包含 1,000,000 行。TD 加载器产生 999,000 条转移，五组数组与官方 `d4rl.qlearning_dataset` 逐元素一致。采集过程中有 12,517 个成功标记和 999 次物理重置；这一区分决定了未来目标和轨迹片段可以跨过哪些行。[数据细节](docs/data.md)
-
-八个条件都在真实 v2 文件上以正式网络宽度和 batch 完成过 CPU 梯度更新。缩小网络后也逐一通过了训练命令、测试用模拟器进程通信和写盘流程。开发机没有 H100 或运行中的 Linux Docker，真实 MuJoCo rollout 和 CUDA 执行的检查分别放在镜像构建步骤和 `scripts/h100.sh smoke`。这些短检查不产生性能结论。
+`bash scripts/h100.sh mini` 运行旧的 CRL 两组论文终点对照。可用 `python3 run.py plan --suite extended` 查看早先的 40 次训练矩阵（含 TRL），用 `bash scripts/h100.sh full` 启动，以 `bash scripts/h100.sh extended-summary` 汇总。八卡四算法实验独立保存于 `runs/pairs/`。

@@ -2,6 +2,7 @@
 
 import math
 import tempfile
+from itertools import product
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -26,6 +27,13 @@ def toy_data():
         terminals=(rows == ends).astype(np.float32), valid_indices=rows[rows < ends],
         episode_ends=ends,
     )
+
+
+@torch.no_grad()
+def set_constant_q(head, value):
+    for p in head.parameters():
+        p.zero_()
+    head[-1].bias.fill_(value)
 
 
 class TorchAgentTests(unittest.TestCase):
@@ -95,7 +103,7 @@ class TorchAgentTests(unittest.TestCase):
         self.assertTrue(torch.isfinite(mean.grad).all())
 
     def test_every_learner_round_trips_full_training_state(self):
-        for method, k in (("td3bc", 2), ("iql", 2), ("crl", 2), ("crl", 5)):
+        for method, k in product(("td3bc", "iql", "crl"), (2, 5)):
             with self.subTest(method=method, k=k), tempfile.TemporaryDirectory() as tmp:
                 agent = create(method, k, 8, self.data, "cpu", True)
                 first = agent.update()
@@ -117,6 +125,85 @@ class TorchAgentTests(unittest.TestCase):
                 self.assertEqual(expected, restored.update())
                 self.assertIn("actor_loss", expected)
                 self.assertFalse(np.array_equal(previous, agent.act(self.obs, self.goals)))
+
+    def test_td_ensembles_preserve_common_weights_streams_and_independent_targets(self):
+        for method in ("td3bc", "iql"):
+            with self.subTest(method=method):
+                a = create(method, 2, 19, self.data, "cpu", True)
+                b = create(method, 5, 19, self.data, "cpu", True)
+                for name, val in a.state_dict().items():
+                    torch.testing.assert_close(val, b.state_dict()[name], rtol=0, atol=0)
+                for _ in range(2):
+                    np.testing.assert_array_equal(a.sample_rows(), b.sample_rows())
+                    torch.testing.assert_close(a.noise((5, 3)), b.noise((5, 3)), rtol=0, atol=0)
+                self.assertEqual(len(b.critics), 5)
+                self.assertEqual(len(b.target_critics), 5)
+                for i, (head, target) in enumerate(zip(b.critics, b.target_critics)):
+                    self.assertTrue(all(p.requires_grad for p in head.parameters()))
+                    self.assertFalse(any(p.requires_grad for p in target.parameters()))
+                    for p, q in zip(head.parameters(), target.parameters()):
+                        self.assertNotEqual(p.data_ptr(), q.data_ptr())
+                        torch.testing.assert_close(p, q, rtol=0, atol=0)
+                    for other in b.critics[:i]:
+                        self.assertNotEqual(head[0].weight.data_ptr(), other[0].weight.data_ptr())
+                        self.assertFalse(torch.equal(head[0].weight, other[0].weight))
+
+    def test_td3_fifth_target_sets_backup_and_actor_uses_q1(self):
+        agent = create("td3bc", 5, 11, self.data, "cpu", True)
+        self.data.actions[:] = 0
+        self.data.rewards[:] = 0
+        self.data.terminals[:] = False
+        with torch.no_grad():
+            for p in agent.actor.parameters():
+                p.zero_()
+        online = (2., 1., 0., -1., -2.)
+        frozen = (4., 3., 2., 1., -3.)
+        for head, target, q, tq in zip(agent.critics, agent.target_critics, online, frozen):
+            set_constant_q(head, q)
+            set_constant_q(target, tq)
+        # Hold online values fixed during this update, leaving its gradients
+        # observable. The second update is where TD3+BC updates the actor.
+        agent.optimizers["critics"].param_groups[0]["lr"] = 0.
+        agent.step = 1
+        metrics = agent.update()
+        target_value = .99 * min(frozen)
+        self.assertAlmostEqual(metrics["critic_loss"], sum((q - target_value)**2 for q in online), places=5)
+        # BC is zero. The sign differentiates Q1 (+2) from the ensemble minimum (-2).
+        self.assertAlmostEqual(metrics["actor_loss"], -2.5, places=6)
+        for head, target, q, tq in zip(agent.critics, agent.target_critics, online, frozen):
+            self.assertAlmostEqual(head[-1].bias.grad.item(), 2 * (q - target_value), places=5)
+            self.assertAlmostEqual(target[-1].bias.item(), .995 * tq + .005 * q, places=5)
+
+    def test_iql_fifth_target_controls_expectile_and_actor_but_qs_bootstrap_v(self):
+        agent = create("iql", 5, 17, self.data, "cpu", True)
+        rows = self.data.valid_indices[:agent.batch_size]
+        agent.sample_rows = lambda: rows
+        self.data.terminals[:] = False
+        self.data.rewards[:] = 1
+        set_constant_q(agent.value, .2)
+        target_min = .15
+        online = (0., -1., 2., 1., 3.)
+        for head, target, q, tq in zip(agent.critics, agent.target_critics, online, (4., 2., 1., 3., target_min)):
+            set_constant_q(head, q)
+            set_constant_q(target, tq)
+        obs, action, next_obs, _, _ = agent.transition()
+        with torch.no_grad():
+            mean = agent.actor(obs)
+            std = agent.actor.log_std.clamp(-5, 2).exp()
+            log_prob = torch.distributions.Normal(mean, std).log_prob(action).sum(-1)
+        metrics = agent.update()
+        self.assertAlmostEqual(metrics["value_loss"], .1 * (target_min - .2)**2, places=7)
+        with torch.no_grad():
+            new_v = agent.value(obs).flatten()
+            self.assertTrue((new_v < .2).all())
+            expected_actor = -(torch.exp(10 * (target_min - new_v)) * log_prob).mean()
+            # r - 1 = 0. The Bellman target therefore isolates the V bootstrap.
+            backup = .99 * agent.value(next_obs).flatten()
+            mse = sum((q - backup).square().mean() for q in online)
+        self.assertAlmostEqual(metrics["actor_loss"], expected_actor.item(), places=6)
+        self.assertAlmostEqual(metrics["critic_loss"], mse.item(), places=5)
+        for head, q in zip(agent.critics, online):
+            self.assertAlmostEqual(head[-1].bias.grad.item(), 2 * (q - backup.mean().item()), places=5)
 
     def test_baseline_reward_and_terminal_masks(self):
         # Constant targets expose reward shifts and whether the bootstrap

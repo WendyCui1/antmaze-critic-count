@@ -7,7 +7,9 @@ import math
 from pathlib import Path
 from statistics import mean, stdev
 
-from protocol import CONDITIONS, SEEDS, checkpoints, eval_seed, score_at
+from protocol import (
+    CONDITIONS, LEGACY_CONDITIONS, SEEDS, STUDY_PAIRS, checkpoints, eval_seed, score_at,
+)
 
 
 def paired_rows(results):
@@ -37,12 +39,46 @@ def stats(scores):
     )
 
 
-def summarize(root, partial):
+def _write_four_pairs(root, results):
+    def fmt(value):
+        return "pending" if value is None else format(value, ".6g")
+
+    rows = []
+    for method, (left, right) in STUDY_PAIRS.items():
+        c = CONDITIONS[left]
+        schedule = checkpoints(c)
+        scores = [
+            score_at(CONDITIONS[name], results[name, 0]) if (name, 0) in results else None
+            for name in (left, right)
+        ]
+        k2, k5 = scores
+        delta = k5 - k2 if k2 is not None and k5 is not None else None
+        rows.append(dict(method=method, seed=0, steps=c.steps, metric=c.metric,
+                         first_eval_step=min(schedule), last_eval_step=max(schedule),
+                         n_checkpoints=len(schedule), episodes_per_checkpoint=next(iter(schedule.values())),
+                         k2=k2, k5=k5, k5_minus_k2=delta))
+        window = (f"{min(schedule)}..{max(schedule)} ({len(schedule)} checkpoints)"
+                  if len(schedule) > 1 else str(c.steps))
+        print(f"{method} seed=0 steps={c.steps} metric={c.metric} eval={window} "
+              f"K2={fmt(k2)} K5={fmt(k5)} K5-K2={fmt(delta)}")
+    write_csv(root / "four_pairs.csv", list(rows[0]), rows)
+
+
+def summarize(root, partial, suite="extended"):
     root = Path(root)
+    if suite == "pairs":
+        names = [name for pair in STUDY_PAIRS.values() for name in pair]
+        requested_seeds = (0,)
+    elif suite == "extended":
+        names = LEGACY_CONDITIONS
+        requested_seeds = SEEDS
+    else:
+        raise ValueError(f"Unknown reporting suite {suite!r}")
     results, seeds, missing = {}, [], []
     provenance = {}
-    for name, c in CONDITIONS.items():
-        for seed in SEEDS:
+    for name in names:
+        c = CONDITIONS[name]
+        for seed in requested_seeds:
             path = root / name / f"seed-{seed}" / "result.json"
             if not path.is_file():
                 missing.append(f"{name}/{seed}")
@@ -61,37 +97,49 @@ def summarize(root, partial):
             ) != ("full", name, seed, c.env, expected, c.steps, asdict(c)):
                 raise ValueError(f"Unexpected experiment protocol at {path}")
             for tag, value in [
-                ("code", spec["code_sha256"]),
-                (c.env, spec["data_sha256"]),
+                ("code", spec.get("code_sha256")),
+                (c.env, spec.get("data_sha256")),
             ]:
+                if not isinstance(value, str) or not value.strip():
+                    raise ValueError(f"Missing {tag} hash at {path}")
                 if provenance.setdefault(tag, value) != value:
                     raise ValueError(f"Mixed {tag} across runs at {path}")
             ev = obj["evaluations"]
+            if set(ev) != set(expected):
+                raise ValueError(f"Unexpected evaluation steps at {path}")
             for step, count in expected.items():
+                reading = ev[step]
+                percentage = reading.get("success_rate")
+                normalized = reading.get("normalized_score")
                 if (
-                    ev[step]["episodes"] != count
-                    or ev[step]["seed"] != eval_seed(seed, int(step), c.method)
-                    or not 0 <= ev[step]["success_rate"] <= 100
-                    or not math.isfinite(ev[step][c.metric])
+                    reading.get("episodes") != count
+                    or reading.get("seed") != eval_seed(seed, int(step), c.method)
+                    or not isinstance(percentage, (float, int))
+                    or not 0 <= percentage <= 100
+                    or not isinstance(normalized, (float, int))
+                    or not math.isfinite(normalized)
                 ):
                     raise ValueError(f"Invalid evaluation at {path} step {step}")
             results[name, seed] = ev
             seeds.append(
                 dict(condition=name, seed=seed, metric=c.metric, score=score_at(c, ev))
             )
-    print(f"Completed {len(results)}/40", flush=True)
+    print(f"Completed {len(results)}/{len(names) * len(requested_seeds)}", flush=True)
     if missing:
         print("Missing: " + ", ".join(missing))
         if not partial:
             return 1
     root.mkdir(parents=True, exist_ok=True)
+    if suite == "pairs":
+        _write_four_pairs(root, results)
+        return 0
     conds = [
         dict(
             condition=n,
-            metric=c.metric,
+            metric=CONDITIONS[n].metric,
             **stats([s["score"] for s in seeds if s["condition"] == n]),
         )
-        for n, c in CONDITIONS.items()
+        for n in LEGACY_CONDITIONS
     ]
     pairs = list(paired_rows(results))
     diffs = []

@@ -1,4 +1,4 @@
-"""Exercise the host mini launcher without starting a container or a GPU job."""
+"""Exercise the host launcher without starting a container or a GPU job."""
 
 import json
 import os
@@ -17,11 +17,14 @@ LAUNCHER = Path(__file__).resolve().parents[1] / "scripts" / "h100.sh"
 def fake_docker(args):
     log = Path(os.environ["FAKE_DOCKER_LOG"])
     record = log / f"{os.getpid()}.json"
-    started = time.monotonic_ns()
-    record.write_text(json.dumps({"args": args, "started": started}))
+    record.write_text(json.dumps(args))
+    if "launch" in args or "summary" in args:
+        return 0
     if "train" not in args:
         return 64
     name = args[args.index("--condition") + 1]
+    with (log / "events").open("a") as events:
+        events.write(f"start {name}\n")
     seed = int(args[args.index("--seed") + 1])
     mode = args[args.index("--mode") + 1] if "--mode" in args else "full"
     if os.environ.get("FAKE_FAILURE") == name:
@@ -53,7 +56,8 @@ def fake_docker(args):
                                 seed=1_000_000 + s) for s, v in scores.items()}
     (folder / "result.json").write_text(json.dumps(dict(
         spec=spec, evaluations=evaluations, attempt="attempts/fixture", elapsed_seconds=1.0)))
-    record.write_text(json.dumps({"args": args, "started": started, "ended": time.monotonic_ns()}))
+    with (log / "events").open("a") as events:
+        events.write(f"end {name}\n")
     return 0
 
 
@@ -81,13 +85,13 @@ class CRLPairLauncherTest(unittest.TestCase):
             proc = subprocess.run(["bash", str(LAUNCHER), *args], env=env, cwd=root,
                                   capture_output=True, text=True, timeout=12)
             records = [json.loads(p.read_text()) for p in log.glob("*.json")]
-            return proc, records
+            events = log / "events"
+            return proc, records, events.read_text().splitlines() if events.exists() else []
 
     def assert_jobs(self, records, gpus):
         self.assertEqual(len(records), 2, records)
         actual = {}
-        for record in records:
-            args = record["args"]
+        for args in records:
             self.assertEqual(args[0], "run")
             self.assertIn("train", args)
             self.assertEqual(args[args.index("--seed") + 1], "0")
@@ -97,24 +101,38 @@ class CRLPairLauncherTest(unittest.TestCase):
             actual[name] = args[args.index("--gpus") + 1]
         self.assertEqual(actual, {"crl-k2": "device=" + gpus[0], "crl-k5": "device=" + gpus[1]})
 
-    def test_default_and_explicit_mini_launch_only_the_crl_pair_in_parallel(self):
-        for args in [(), ("mini",)]:
+    def test_default_and_pairs_start_one_eight_card_training_container(self):
+        for args in [(), ("pairs",)]:
             with self.subTest(args=args):
-                proc, records = self.launch(*args)
+                proc, records, _ = self.launch(*args)
                 self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-                self.assert_jobs(records, ("0", "1"))
+                launches = [args for args in records if "launch" in args]
+                summaries = [args for args in records if "summary" in args]
+                self.assertEqual(len(launches), 1, records)
+                self.assertLessEqual(len(summaries), 1)
+                self.assertEqual(len(records), len(launches) + len(summaries))
+                self.assertEqual(launches[0][launches[0].index("--gpus") + 1], "all")
+                for call in records:
+                    self.assertEqual(call[0], "run")
+                    self.assertEqual(call[call.index("--suite") + 1], "pairs")
+
+    def test_explicit_mini_launches_only_the_crl_pair_in_parallel(self):
+        proc, records, _ = self.launch("mini")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assert_jobs(records, ("0", "1"))
+        self.assertIn("90.0%", proc.stdout)
+        self.assertIn("+8.0", proc.stdout)
 
     def test_one_gpu_runs_the_two_conditions_sequentially(self):
-        proc, records = self.launch("mini", single_gpu=True)
+        proc, records, events = self.launch("mini", single_gpu=True)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assert_jobs(records, ("0", "0"))
-        first, second = sorted(records, key=lambda r: r["started"])
-        self.assertLessEqual(first["ended"], second["started"])
+        self.assertEqual(events, ["start crl-k2", "end crl-k2", "start crl-k5", "end crl-k5"])
 
     def test_either_training_failure_propagates(self):
         for failed in ["crl-k2", "crl-k5"]:
             with self.subTest(failed=failed):
-                proc, records = self.launch("mini", fail=failed)
+                proc, records, _ = self.launch("mini", fail=failed)
                 self.assertNotEqual(proc.returncode, 0)
                 self.assert_jobs(records, ("0", "1"))
 

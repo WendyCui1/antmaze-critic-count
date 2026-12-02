@@ -108,6 +108,10 @@ def optimize(optimizer, loss):
     optimizer.step()
 
 
+def min_target_q(target_critics, pairs):
+    return torch.stack([head(pairs).flatten() for head in target_critics]).amin(dim=0)
+
+
 @torch.no_grad()
 def polyak(target, online):
     for dest, src in zip(target.parameters(), online.parameters()):
@@ -247,7 +251,7 @@ class TD3BC(Learner):
         width = 32 if small else 256
         self.batch_size = 16 if small else 256
         self.actor = nn.Sequential(mlp(self.obs_dim, width, self.act_dim), nn.Tanh())
-        self.critics = nn.ModuleList(mlp(self.obs_dim + self.act_dim, width, 1) for _ in range(2))
+        self.critics = nn.ModuleList(mlp(self.obs_dim + self.act_dim, width, 1) for _ in range(k))
         self.target_actor = copy.deepcopy(self.actor).requires_grad_(False)
         self.target_critics = copy.deepcopy(self.critics).requires_grad_(False)
         self.finish_init()
@@ -258,8 +262,8 @@ class TD3BC(Learner):
             noise = (self.noise(action.shape) * 0.2).clamp(-0.5, 0.5)
             next_action = (self.target_actor(next_obs) + noise).clamp(-1, 1)
             next_pair = torch.cat((next_obs, next_action), -1)
-            next_q = torch.minimum(self.target_critics[0](next_pair), self.target_critics[1](next_pair))
-            target = reward + GAMMA * mask * next_q.flatten()
+            next_q = min_target_q(self.target_critics, next_pair)
+            target = reward + GAMMA * mask * next_q
         pairs = torch.cat((obs, action), -1)
         critic_loss = sum(F.mse_loss(head(pairs).flatten(), target) for head in self.critics)
         optimize(self.optimizers["critics"], critic_loss)
@@ -289,6 +293,12 @@ class IQL(Learner):
         self.value = mlp(self.obs_dim, width, 1)
         init_layers(self.critics, "orthogonal")
         init_layers(self.value, "orthogonal")
+        # Construct the original twins and V first: extending the ensemble
+        # must preserve their original seed-dependent parameter draws.
+        for _ in range(2, k):
+            head = mlp(self.obs_dim + self.act_dim, width, 1)
+            init_layers(head, "orthogonal")
+            self.critics.append(head)
         self.target_critics = copy.deepcopy(self.critics).requires_grad_(False)
         self.finish_init()
 
@@ -297,7 +307,7 @@ class IQL(Learner):
         action = action.clamp(-1 + 1e-5, 1 - 1e-5)
         pairs = torch.cat((obs, action), -1)
         with torch.no_grad():
-            target_q = torch.minimum(self.target_critics[0](pairs), self.target_critics[1](pairs)).flatten()
+            target_q = min_target_q(self.target_critics, pairs)
         diff = target_q - self.value(obs).flatten()
         value_loss = (torch.where(diff > 0, 0.9, 0.1) * diff.square()).mean()
         optimize(self.optimizers["value"], value_loss)
@@ -325,10 +335,10 @@ def create(method: str, k: int, seed: int, data, device: str, small: bool = Fals
     methods = {"crl": CRL, "td3bc": TD3BC, "iql": IQL}
     if method not in methods:
         raise ValueError(f"Unknown torch method {method!r}")
-    if k != 2 and (method != "crl" or k != 5):
-        raise ValueError("CRL supports K=2 or K=5. TD3+BC and IQL use K=2.")
+    if k not in (2, 5):
+        raise ValueError("Supported critic counts are K=2 and K=5.")
     # Initialize on CPU, then transfer. Actor and the first two critics are
-    # initialized identically in both CRL conditions at a given seed.
+    # initialized identically in both conditions of each method at a given seed.
     with torch.random.fork_rng(devices=[]):
         torch.default_generator.manual_seed(seed)
         return methods[method](method, k, seed, data, device, small)

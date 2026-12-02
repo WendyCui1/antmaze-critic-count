@@ -77,7 +77,7 @@ class RunnerTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, redirect_stdout(StringIO()):
             root = Path(tmp)
             self.assertEqual(summarize(root, False), 1)
-            for name, seed in run.all_jobs():
+            for name, seed in run.all_jobs(suite="extended"):
                 c = CONDITIONS[name]
                 counts = {str(step): n for step, n in checkpoints(c).items()}
                 spec = dict(

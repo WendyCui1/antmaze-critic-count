@@ -3,8 +3,8 @@
 | 方法 | 数据 | 策略输入 | 隐藏层 | 批大小 | 优化器 |
 |---|---|---|---|---:|---|
 | CRL+BC，K=2 或 5 | large-play-v2 | 原始状态和目标 XY | 1024、1024 | 1024 | Adam，3e-4 |
-| TD3+BC | large-play-v2 | 原始状态 | 256、256 | 256 | Adam，3e-4 |
-| IQL | large-play-v2 | 原始状态 | 256、256 | 256 | Adam，3e-4，actor 余弦衰减 |
+| TD3+BC，K=2 或 5 | large-play-v2 | 原始状态 | 256、256 | 256 | Adam，3e-4 |
+| IQL，K=2 或 5 | large-play-v2 | 原始状态 | 256、256 | 256 | Adam，3e-4，actor 余弦衰减 |
 
 ## CRL 的目标与集成
 
@@ -18,9 +18,11 @@ actor 用状态和相同的未来目标构造 tanh 高斯分布。每个样本�
 
 本项目也在 v2 上训练并评估两种 TD 基线，以便所有方法使用同一数据版本。原论文表 1 的两种 TD 基线列引用了 v0 上的历史成绩。v2 修正了 timeout 标记，并在各评估回合重置具体目标坐标，因此应单独标明本项目基线的环境版本。[CRL 表 1 脚注](https://arxiv.org/html/2206.07568#S5.T1) · [D4RL 环境实现](https://github.com/Farama-Foundation/D4RL/blob/89141a689b0353b0dac3da5cba60da4b1b16254d/d4rl/locomotion/ant.py#L165-L188)
 
-TD3+BC 直接使用原始稀疏奖励和未标准化的状态。每步更新两个 Q，计算 Bellman 目标时对目标 actor 的动作加入标准差 0.2、截断幅度 0.5 的噪声，并取两个目标 Q 的较小值。每两步更新一次 actor 并软更新两个目标网络，系数 0.005。actor 的 Q 项使用第一个在线 critic，权重为 2.5 除以该批动作对应的平均绝对 Q，BC 项为数据动作均方误差。[原论文附录 C.1](https://arxiv.org/pdf/2106.06860#page=17) · [TD3+BC 训练代码](https://github.com/sfujim/TD3_BC/blob/main/TD3_BC.py#L96-L139)
+TD3+BC 和 IQL 的论文基线均采用双 Q。K=5 是本项目对这两种算法增设的消融条件。各组有一个 actor、K 个参数独立的在线 Q，以及一一对应的 K 个目标 Q。两个 K 的配对实验使用相同的初始 actor、前两个 Q、训练样本顺序，IQL 还共享初始 V，TD3+BC 还共享目标动作噪声序列。每个在线 Q 单独计算批内平均的均方误差，总 critic 损失为 K 项之和，因此单个 Q 的梯度系数保持一致。
 
-IQL 使用 r−1，将数据动作夹到绝对值 1−1e−5 的范围内。先用两个目标 Q 的较小值、expectile 0.9 更新 V，再用新 V 计算优势与 TD 目标。actor 用优势加权最大似然，权重为 exp(10A)，上限 100。动作密度为以 tanh(mean 网络输出) 为均值的高斯，log std 为与状态无关的可训练向量。actor 学习率在 1,000,000 步内余弦衰减至零。在线 Q 学习目标使用新 V 和折扣 0.99。目标 Q 的软更新系数为 0.005。两种 TD 基线均以真实 terminal 控制未来回报的自举。[IQL 配置](https://github.com/ikostrikov/implicit_q_learning/blob/master/configs/antmaze_config.py) · [更新顺序与策略分布](https://github.com/ikostrikov/implicit_q_learning/blob/master/learner.py#L23-L95) · [数据预处理](https://github.com/ikostrikov/implicit_q_learning/blob/master/dataset_utils.py#L65-L92) · [奖励处理](https://github.com/ikostrikov/implicit_q_learning/blob/master/train_offline.py#L62-L69)
+TD3+BC 直接使用原始稀疏奖励和未标准化的状态。每步更新 K 个 Q，计算 Bellman 目标时对目标 actor 的动作加入标准差 0.2、截断幅度 0.5 的噪声，并逐样本取 K 个目标 Q 的最小值。每两步更新一次 actor，并以系数 0.005 软更新目标 actor 与全部目标 Q。actor 的 Q 项使用第一个在线 critic，权重为 2.5 除以该批动作对应的平均绝对 Q，BC 项为数据动作均方误差。[原论文附录 C.1](https://arxiv.org/pdf/2106.06860#page=17) · [TD3+BC 训练代码](https://github.com/sfujim/TD3_BC/blob/main/TD3_BC.py#L96-L139)
+
+IQL 使用 r−1，将数据动作夹到绝对值 1−1e−5 的范围内。两组各有一个 V。先以 K 个目标 Q 的逐样本最小值为回归目标，用 expectile 0.9 更新 V。优势 A 由同一个最小 Q 减去更新后的 V(s) 得到。actor 用优势加权最大似然，权重为 exp(10A)，上限 100。动作密度为以 tanh(mean 网络输出) 为均值的高斯，log std 为与状态无关的可训练向量。actor 学习率在 1,000,000 步内余弦衰减至零。在线 Q 学习目标使用新 V 和折扣 0.99。目标 Q 的软更新系数为 0.005。两种 TD 基线均以真实 terminal 控制未来回报的自举。[IQL 配置](https://github.com/ikostrikov/implicit_q_learning/blob/master/configs/antmaze_config.py) · [更新顺序与策略分布](https://github.com/ikostrikov/implicit_q_learning/blob/master/learner.py#L23-L95) · [数据预处理](https://github.com/ikostrikov/implicit_q_learning/blob/master/dataset_utils.py#L65-L92) · [奖励处理](https://github.com/ikostrikov/implicit_q_learning/blob/master/train_offline.py#L62-L69)
 
 ## 移植与数值差异
 

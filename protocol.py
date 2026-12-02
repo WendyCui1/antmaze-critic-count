@@ -36,6 +36,21 @@ CONDITIONS = {
     "dcrl-k2": Condition("dcrl", 2, 1_000_000),
     "dcrl-k5": Condition("dcrl", 5, 1_000_000),
 }
+LEGACY_CONDITIONS = tuple(CONDITIONS)
+CONDITIONS.update({
+    "crl-k2-75k": Condition("crl", 2, 75_000),
+    "td3bc-k2": Condition("td3bc", 2, 1_000_000),
+    "td3bc-k5": Condition("td3bc", 5, 1_000_000),
+    "iql-k2": Condition("iql", 2, 1_000_000),
+    "iql-k5": Condition("iql", 5, 1_000_000),
+})
+
+STUDY_PAIRS = {
+    "crl": ("crl-k2-75k", "crl-k5"),
+    "td3bc": ("td3bc-k2", "td3bc-k5"),
+    "iql": ("iql-k2", "iql-k5"),
+    "dcrl": ("dcrl-k2", "dcrl-k5"),
+}
 
 
 def checkpoints(c):

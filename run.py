@@ -16,7 +16,7 @@ import sys
 import time
 import uuid
 
-from protocol import CONDITIONS, SEEDS, checkpoints, eval_seed
+from protocol import CONDITIONS, LEGACY_CONDITIONS, SEEDS, STUDY_PAIRS, checkpoints, eval_seed
 from report import summarize
 
 HERE = Path(__file__).resolve().parent
@@ -185,23 +185,36 @@ def run_training(args):
         )
 
 
-def all_jobs(seeds=SEEDS):
-    return [(name, seed) for seed in seeds for name in CONDITIONS]
+def all_jobs(seeds=None, suite="pairs"):
+    if suite == "pairs":
+        if seeds is not None and tuple(seeds) != (0,):
+            raise ValueError("The paired study uses seed 0")
+        return [(name, 0) for pair in STUDY_PAIRS.values() for name in pair]
+    if suite != "extended":
+        raise ValueError(f"Unknown suite: {suite}")
+    selected = SEEDS if seeds is None else seeds
+    if len(set(selected)) != len(selected):
+        raise ValueError("Duplicate training seeds")
+    return [(name, seed) for seed in selected for name in LEGACY_CONDITIONS]
+
+
+def suite_output(root, suite):
+    return root / "pairs" if suite == "pairs" else root
 
 
 def dispatch(args):
     gpus = args.gpus.split(",")
     if any(not gpu.isdigit() for gpu in gpus) or len(set(gpus)) != len(gpus):
         raise ValueError("--gpus requires comma-separated, unique GPU ordinals")
-    for filename in {c.env + ".hdf5" for c in CONDITIONS.values()}:
+    planned = all_jobs(args.seeds, args.suite)
+    output = suite_output(args.output, args.suite)
+    for filename in {CONDITIONS[name].env + ".hdf5" for name, _ in planned}:
         if not (args.data_dir / filename).is_file():
             raise FileNotFoundError(args.data_dir / filename)
-    if len(set(args.seeds)) != len(args.seeds):
-        raise ValueError("Duplicate training seeds")
-    jobs = iter(all_jobs(args.seeds))
+    jobs = iter(planned)
     running = {}
     failures = []
-    logs = args.output / "launch-logs" / uuid.uuid4().hex
+    logs = output / "launch-logs" / uuid.uuid4().hex
     logs.mkdir(parents=True)
 
     def stop(signum, frame):
@@ -245,7 +258,7 @@ def dispatch(args):
                     "--data-dir",
                     str(args.data_dir),
                     "--output",
-                    str(args.output),
+                    str(output),
                     "--env-python",
                     args.env_python,
                 ]
@@ -290,14 +303,14 @@ def dispatch(args):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     subs = parser.add_subparsers(dest="command", required=True)
-    subs.add_parser("plan")
+    plan = subs.add_parser("plan")
     train = subs.add_parser("train")
     train.add_argument("--condition", choices=CONDITIONS, required=True)
     train.add_argument("--seed", type=int, choices=SEEDS, required=True)
     train.add_argument("--device", default="cuda")
     launch = subs.add_parser("launch")
     launch.add_argument("--gpus", default="0,1,2,3,4,5,6,7")
-    launch.add_argument("--seeds", nargs="+", type=int, choices=SEEDS, default=SEEDS)
+    launch.add_argument("--seeds", nargs="+", type=int, choices=SEEDS)
     for framework in ("torch", "jax"):
         launch.add_argument(
             "--" + framework + "-python",
@@ -313,16 +326,21 @@ def main(argv=None):
     report = subs.add_parser("summary")
     report.add_argument("--output", type=Path, default=Path("runs"))
     report.add_argument("--allow-partial", action="store_true")
+    for p in (plan, launch, report):
+        p.add_argument("--suite", choices=("pairs", "extended"), default="pairs")
     args = parser.parse_args(argv)
     if args.command == "train":
         run_training(args)
     elif args.command == "launch":
-        return dispatch(args)
+        status = dispatch(args)
+        if status == 0 and args.suite == "pairs" and args.mode == "full":
+            return summarize(suite_output(args.output, args.suite) / "full", False, suite=args.suite)
+        return status
     elif args.command == "summary":
-        return summarize(args.output / "full", args.allow_partial)
+        return summarize(suite_output(args.output, args.suite) / "full", args.allow_partial, suite=args.suite)
     else:
         print("condition\tseed\tenvironment\tcritics\tupdates\teval_step:episodes")
-        for name, seed in all_jobs():
+        for name, seed in all_jobs(suite=args.suite):
             c = CONDITIONS[name]
             ev = ",".join(f"{s}:{e}" for s, e in checkpoints(c).items())
             print(f"{name}\t{seed}\t{c.env}\t{c.k}\t{c.steps}\t{ev}")

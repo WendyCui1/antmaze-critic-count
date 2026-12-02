@@ -30,11 +30,11 @@ docker run --rm --network none --gpus all -e XLA_PYTHON_CLIENT_PREALLOCATE=false
   --entrypoint /opt/jax/bin/python antmaze-critics:1 docker/check_gpu.py jax --count 8
 ```
 
-将仓库源码中的 `scripts/h100.sh` 一并转入训练机。在仓库目录中启动 smoke。它用小网络和短训练运行全部八组条件，包含真实环境评估。随后启动全量训练。运行结果按模式落在 `runs/` 下。
+将同一提交的整个仓库转入训练机。脚本把该目录只读挂载到容器的 /src，因此已有本项目镜像时可直接使用更新后的训练代码。在仓库目录中启动 smoke。它用小网络和短训练运行全部八组条件，包含真实环境评估。随后启动四种算法的两组正式训练。运行结果按模式落在 `runs/pairs/` 下。
 
 ```bash
 bash scripts/h100.sh smoke
-bash scripts/h100.sh full
+bash scripts/h100.sh pairs
 bash scripts/h100.sh summary
 ```
 

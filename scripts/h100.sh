@@ -2,7 +2,7 @@
 # Launch from a Linux host with the image and data already staged.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-mode="${1:-mini}"
+mode="${1:-pairs}"
 tag="${ANTMAZE_IMAGE:-antmaze-critics:1}"
 data_dir="${ANTMAZE_DATA:-$PWD/data}"
 run_dir="${ANTMAZE_RUNS:-$PWD/runs}"
@@ -38,10 +38,15 @@ if [[ "$mode" == mini ]]; then
   exec python3 scripts/report_crl_pair.py "$run_dir"
 fi
 
+# The image supplies Python/CUDA/MuJoCo. Bind the current checkout so intranet
+# machines can also use the new learners with their already-staged image.
+container+=(--workdir /src -v "$PWD:/src:ro")
 case "$mode" in
-  smoke) args=(launch --mode smoke --seeds 0); gpu=(--gpus all) ;;
-  full) args=(launch); gpu=(--gpus all) ;;
-  summary) args=(summary); gpu=() ;;
-  *) echo "Usage: bash scripts/h100.sh {mini|smoke|full|summary}" >&2; exit 2 ;;
+  pairs) args=(launch --suite pairs --data-dir /work/data --output /work/runs); gpu=(--gpus all) ;;
+  smoke) args=(launch --suite pairs --mode smoke --data-dir /work/data --output /work/runs); gpu=(--gpus all) ;;
+  summary) args=(summary --suite pairs --output /work/runs); gpu=() ;;
+  full) args=(launch --suite extended --data-dir /work/data --output /work/runs); gpu=(--gpus all) ;;
+  extended-summary) args=(summary --suite extended --output /work/runs); gpu=() ;;
+  *) echo "Usage: bash scripts/h100.sh {pairs|smoke|summary|mini|full|extended-summary}" >&2; exit 2 ;;
 esac
 exec "${container[@]}" "${gpu[@]}" "$tag" "${args[@]}"
