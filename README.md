@@ -1,5 +1,21 @@
 # D4RL AntMaze large-play 上的 critic 数量实验
 
+## 小实验：复现论文中 CRL 的两格结果
+
+默认只跑 **CRL+BC、一个任务、一个种子、两次训练**。固定 `antmaze-large-play-v2` 和 seed 0，K=2 训练 150,000 步，K=5 训练 75,000 步。保留原论文的网络大小、batch 及每个评估点 1,000 回合。[CRL 表 1](https://arxiv.org/html/2206.07568#S5.T1) · [训练预算](https://arxiv.org/pdf/2206.07568v1#page=10)
+
+按下文准备镜像和数据后，在仓库根目录执行：
+
+```bash
+bash scripts/h100.sh mini
+```
+
+默认使用 GPU 0、1 各跑一个条件；单卡运行用 `CRL_GPUS=0 bash scripts/h100.sh mini`，两组会依次执行。已有上版镜像和数据的用户更新仓库即可。宿主机使用 Python 3.9+ 读取结果。
+
+结束时会显示两个比较。**对照论文**时，看 K=2 在 150,000 步和 K=5 在 75,000 步的成功率，论文五个种子的均值分别为 41.6% 和 48.6%。**看 critic 数量的影响**时，取两组在 75,000 步的同种子成功率之差，无需额外训练。一个种子只能给出一次配对观测。
+
+## 扩展实验（40 次训练）
+
 在同一份 D4RL v2 数据上重跑 CRL 表 1 红框中的四个条件，并在 CRL、Transitive RL（TRL）、Divide-and-Conquer RL（DCRL）三个方法内分别比较 K=2 与 K=5。同一方法内以相同步数配对，保持数据、每个 critic 的宽深和评估协议一致。五个相同的训练种子 0–4，共 40 次训练。[CRL 表 1](https://arxiv.org/html/2206.07568#S5.SS5) · [TRL](https://arxiv.org/abs/2510.22512) · [DCRL](https://arxiv.org/abs/2609.02237)
 
 | 条件 | D4RL 版本 | 每个种子的更新步数 | 每个种子的读数 | CRL 表 1 参考值 |
@@ -31,20 +47,20 @@ docker save antmaze-critics:1 | gzip > antmaze-critics-image.tar.gz
 
 将镜像归档和整个 `data/` 目录传到内网，内网使用同一提交的仓库。数据脚本校验 Berkeley 原始 v2 HDF5 的 SHA-256，并记录版本、来源及轨迹边界。[数据及评估说明](docs/data.md) · [镜像依赖](docs/container.md)
 
-## 内网 8 × H100 80 GB 上运行
+## 内网运行
 
-同一时间每张卡运行一个独立种子任务。先用八组短训练检查 CUDA、JAX、Torch、实际数据与模拟器 IPC，然后启动完整矩阵。短训练单独写入 `runs/smoke/`。
+载入镜像后，执行小实验入口。
 
 ```bash
 docker load -i antmaze-critics-image.tar.gz
-bash scripts/h100.sh smoke
-bash scripts/h100.sh full
-bash scripts/h100.sh summary
+bash scripts/h100.sh mini
 ```
 
-可用环境变量 `ANTMAZE_DATA`、`ANTMAZE_RUNS` 设置宿主机的绝对目录。每次启动的子进程日志位于 `runs/launch-logs/`。相同代码、数据和协议下重跑会跳过已完成的种子。中断的种子从第 1 步重跑，保留之前尝试的日志。每个成功种子保存最终权重、评估结果、训练指标、配置和数据哈希。
+如需八卡扩展矩阵，可依次运行 `bash scripts/h100.sh smoke`、`bash scripts/h100.sh full`、`bash scripts/h100.sh summary`。
 
-## 读取 critic 数量的影响
+可用环境变量 `ANTMAZE_DATA`、`ANTMAZE_RUNS` 设置宿主机的绝对目录。扩展矩阵的子进程日志位于 `runs/launch-logs/`。相同代码、数据和协议下重跑会跳过已完成的种子。中断的种子从第 1 步重跑，保留之前尝试的日志。每个成功种子保存最终权重、评估结果、训练指标、配置和数据哈希。
+
+## 读取扩展实验的汇总
 
 - `runs/full/paired_seeds.csv` 给出每个配对种子的 K=2、K=5 和差值（百分点）。这是看某个算法是否稳定受益的原始读数。
 - `runs/full/paired_summary.csv` 给出三种算法各自的平均差值、种子间样本标准差及五个配对差值的双侧 95% t 区间。正值表示 K=5 的平均成功率更高。
